@@ -11,6 +11,13 @@ outputs/validated/*.pkl
 backend/.data_key
 outputs/final/*.pkl
 
+# Generated training outputs; recreate locally by running the training scripts.
+outputs/baseline_comparison.csv
+outputs/dt_feature_importance.csv
+outputs/figures/
+outputs/logs/
+outputs/validated/
+
 # Local database is created by the app; keep it out of fresh clones.
 backend/app.db
 
@@ -31,4 +38,13 @@ outputs/format_javascript.cjs
 ~$*.docx
 
 HUONG_DAN_CHAY_DEMO.docx
+# Reports and supporting documents are maintained outside the application source.
 Report
+
+# Temporary report-rendering assets and helper scripts.
+temp/build_remaining_guide.py
+temp/build_report_guide.py
+temp/build_report_images.py
+temp/latest_report_media/
+temp/report_media/
+temp/*_contact.png
