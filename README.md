@@ -339,3 +339,26 @@ Cách khác: dùng tiện ích **Live Server** của VS Code, chuột phải và
 | Nguyễn Văn Hoàng | Frontend Developer |
 
 Kế hoạch chi tiết 10 tuần: [`info/Ke_hoach_10_tuan_Chan_doan_Dot_quy V3.docx`](info/Ke_hoach_10_tuan_Chan_doan_Dot_quy%20V3.docx)
+
+---
+
+## 9. Cập nhật hoàn thiện các yêu cầu chức năng (07/12/2026)
+
+Các bổ sung mới nhất nhằm đáp ứng đầy đủ đặc tả của cả 3 phân hệ:
+
+- **Nhật ký hoạt động API (Admin):**
+  - Bổ sung bảng `api_logs` ([`backend/app/models.py`](backend/app/models.py)) và HTTP middleware `log_api_activity` ([`backend/app/main.py`](backend/app/main.py)) tự động ghi nhận `method`, `path`, `status_code`, `user_email`, `role`, `duration_ms` và thời gian theo múi giờ Việt Nam (UTC+7).
+  - Bổ sung endpoint `GET /admin/logs` và bảng **Nhật ký hoạt động API** trên giao diện Quản trị viên ([`frontend/app.js`](frontend/app.js)).
+- **Thông tin phiên bản tệp mô hình `.pkl` (Admin):**
+  - Mở rộng `GET /admin/system` và giao diện Admin để hiển thị rõ `model_version`, thời gian cập nhật tệp (`model_updated_at`), dung lượng (`model_size_kb`), mã băm `SHA-256` (`model_sha256`) và số lượng API logs.
+- **Xuất báo cáo PDF / Excel kèm biểu đồ & xuất theo từng bệnh nhân (Bác sĩ):**
+  - Nâng cấp `GET /doctor/export` hỗ trợ thêm tham số tùy chọn `patient_id` để xuất riêng từng hồ sơ hoặc toàn bộ danh sách.
+  - Tự động sinh biểu đồ chỉ số y tế bằng `matplotlib` (diễn biến điểm nguy cơ kèm đường ngưỡng & phân bố Đường huyết / BMI), nhúng trực tiếp vào file `.xlsx` (`xl/media/chart1.png`) và xuất file `.pdf` hỗ trợ đầy đủ tiếng Việt có dấu kèm bảng tổng hợp.
+  - Bổ sung nút **Xuất Excel hồ sơ** và **Xuất PDF hồ sơ** ngay trong khung chi tiết từng bệnh nhân.
+- **Khuyến cáo cá nhân hóa & Chi tiết lịch sử 10 chỉ số + SHAP (Bệnh nhân / Bác sĩ / Admin):**
+  - Bổ sung trường `recommendations` trong `PredictResponse` ([`backend/app/schemas.py`](backend/app/schemas.py)) sinh lời khuyên lối sống/thăm khám theo từng yếu tố nguy cơ (tăng huyết áp, bệnh tim, đường huyết >= 126 mg/dL, BMI >= 25, hút thuốc, mức vượt ngưỡng).
+  - Bổ sung nút **Chi tiết** trên từng dòng bảng lịch sử để xem lại đầy đủ 10 chỉ số sinh hiệu đầu vào, biểu đồ SHAP và khuyến cáo của lần đo đó.
+- **Tài liệu hướng dẫn chạy demo:** Xem [`HUONG_DAN_CHAY_DEMO.docx`](HUONG_DAN_CHAY_DEMO.docx).
+- **Đồng bộ CSDL & lựa chọn mô hình theo báo cáo:**
+  - Bổ sung liên kết `predictions.user_id` và `history.prediction_id` ([`backend/app/models.py`](backend/app/models.py), [`backend/app/main.py`](backend/app/main.py)): mỗi lượt gọi `POST /predict` đồng thời lưu bản ghi đầu vào/kết quả vào bảng `predictions` và liên kết với bảng `history` đúng theo đặc tả UC02 & sơ đồ ERD trong báo cáo.
+  - Quy trình huấn luyện chuẩn [`src/train_validated.py`](src/train_validated.py) (được `run.py` ưu tiên chạy) và [`src/week5.py`](src/week5.py) (đã đồng bộ import từ `week4_fix`) đều cho phép chọn mô hình không cần SMOTE (`passthrough` / `scale_pos_weight` trên dữ liệu gốc) nếu cho chỉ số đánh giá cao hơn.

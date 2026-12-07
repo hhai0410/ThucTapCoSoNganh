@@ -39,7 +39,7 @@ from xgboost import XGBClassifier
 from lightgbm import LGBMClassifier
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from week4 import load_week3_artifacts, TARGET_RECALL, RANDOM_STATE
+from week4_fix import load_week3_artifacts, TARGET_RECALL, RANDOM_STATE
 
 warnings.filterwarnings("ignore")
 

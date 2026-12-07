@@ -164,6 +164,7 @@ class PredictResponse(BaseModel):
     threshold: float = 0.18
     shap: List[ShapItem] = Field(default_factory=list)
     shap_unit: str = "raw_model_output"
+    recommendations: List[str] = Field(default_factory=list)
 
 class UserUpdate(BaseModel):
     role: Literal["user", "doctor", "admin"] | None = None

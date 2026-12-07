@@ -10,3 +10,25 @@ outputs/validated/*.pkl
 
 backend/.data_key
 outputs/final/*.pkl
+
+# Local database is created by the app; keep it out of fresh clones.
+backend/app.db
+
+# Local review screenshots, generated renders, and temporary databases.
+outputs/preview.db
+outputs/report_diagrams_review.png
+outputs/review_*_figures.png
+outputs/ui-*.png
+outputs/cap_toc_page_*.png
+outputs/van_dap_render/
+
+# Generated defense-study package (not needed to run the application).
+outputs/ON_TAP_VAN_DAP_CAP_TOC_QA.pdf
+outputs/build_van_dap_*.py
+outputs/render_van_dap_*.ps1
+outputs/render_cap_toc.ps1
+outputs/format_javascript.cjs
+~$*.docx
+
+HUONG_DAN_CHAY_DEMO.docx
+Report

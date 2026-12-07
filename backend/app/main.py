@@ -1,11 +1,14 @@
-from fastapi import FastAPI, Depends, HTTPException, status
+from fastapi import FastAPI, Depends, HTTPException, status, Request
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError
 from jose import jwt, JWTError
 import json
+import time
+import hashlib
+from datetime import datetime, timezone, timedelta
 from fastapi import Header, Query, UploadFile, File
-from .database import engine, Base, get_db
+from .database import engine, Base, get_db, SessionLocal
 from . import models, schemas, security
 import pandas as pd
 import joblib
@@ -18,6 +21,12 @@ from sqlalchemy import inspect, text
 if "is_active" not in {c["name"] for c in inspect(engine).get_columns("users")}:
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+if "user_id" not in {c["name"] for c in inspect(engine).get_columns("predictions")}:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE predictions ADD COLUMN user_id INTEGER"))
+if "prediction_id" not in {c["name"] for c in inspect(engine).get_columns("history")}:
+    with engine.begin() as conn:
+        conn.execute(text("ALTER TABLE history ADD COLUMN prediction_id INTEGER"))
 
 DEMO_MODE = os.getenv("DEMO_MODE", "1") == "1"
 from .privacy import encrypt_legacy_rows
@@ -30,6 +39,46 @@ app.add_middleware(
     allow_methods=["*"],  # Quan trọng nhất: Cho phép mọi phương thức (để không bị chặn OPTIONS)
     allow_headers=["*"],  # Cho phép gửi mọi header (để không bị chặn Authorization token)
 )
+
+
+@app.middleware("http")
+async def log_api_activity(request: Request, call_next):
+    path = request.url.path
+    if request.method == "OPTIONS" or path.startswith("/web") or path == "/favicon.ico":
+        return await call_next(request)
+    start = time.perf_counter()
+    response = await call_next(request)
+    duration_ms = round((time.perf_counter() - start) * 1000, 2)
+    user_email, role = None, None
+    auth_header = request.headers.get("authorization", "")
+    if auth_header.startswith("Bearer "):
+        try:
+            payload = jwt.decode(auth_header[7:].strip(), security.SECRET_KEY, algorithms=[security.ALGORITHM])
+            user_email = payload.get("sub")
+            role = payload.get("role")
+        except JWTError:
+            pass
+    try:
+        db = SessionLocal()
+        try:
+            if user_email and not role:
+                u = db.query(models.User).filter(models.User.email == user_email).first()
+                if u:
+                    role = u.role
+            db.add(models.ApiLog(
+                user_email=user_email,
+                role=role,
+                method=request.method,
+                path=path,
+                status_code=response.status_code,
+                duration_ms=duration_ms,
+            ))
+            db.commit()
+        finally:
+            db.close()
+    except Exception:
+        pass
+    return response
 
 
 # 1. Hàm trung gian giải mã Token để tìm ra User hiện tại
@@ -119,6 +168,25 @@ try:
     load_model()
 except Exception:
     logging.exception("Không nạp được mô hình")
+
+def build_recommendations(req: schemas.PredictRequest, is_high_risk: int) -> list[str]:
+    recs = []
+    if is_high_risk:
+        recs.append("Điểm sàng lọc vượt ngưỡng cảnh báo: nên đặt lịch thăm khám bác sĩ chuyên khoa thần kinh/tim mạch để được đánh giá lâm sàng.")
+    if req.hypertension == 1:
+        recs.append("Theo dõi huyết áp định kỳ hàng ngày, giảm muối trong khẩu phần ăn và tuân thủ điều trị tăng huyết áp (nếu có).")
+    if req.heart_disease == 1:
+        recs.append("Tái khám tim mạch định kỳ, theo dõi nhịp tim và các chỉ số mỡ máu theo hướng dẫn bác sĩ.")
+    if req.avg_glucose_level >= 126:
+        recs.append("Đường huyết trung bình ở mức cao (>= 126 mg/dL): hạn chế đường tinh luyện, kiểm tra HbA1c và tham vấn bác sĩ.")
+    if req.bmi >= 25:
+        recs.append("Chỉ số BMI vượt mức bình thường (>= 25): duy trì chế độ ăn cân bằng và vận động thể lực đều đặn (ít nhất 150 phút/tuần).")
+    if req.smoking_status == "smokes":
+        recs.append("Đang hút thuốc lá làm tăng đáng kể nguy cơ đột quỵ: nên có kế hoạch giảm dần và cai thuốc lá.")
+    if not recs:
+        recs.append("Duy trì lối sống lành mạnh, ăn uống cân bằng, vận động thường xuyên và kiểm tra sức khỏe định kỳ.")
+    return recs
+
 
 # 4. API Predict (Tích hợp thư viện SHAP thực tế)
 @app.post("/predict", response_model=schemas.PredictResponse)
@@ -230,6 +298,7 @@ def predict(request: schemas.PredictRequest, authorization: str = Header(None), 
         raise HTTPException(status_code=503, detail="Không tạo được giải thích mô hình")
 
     # 4. Lưu lịch sử
+    recommendations = build_recommendations(request, is_high_risk)
     action_data = {
         "performed_by": user.id,
         "input": request.model_dump(),
@@ -237,14 +306,25 @@ def predict(request: schemas.PredictRequest, authorization: str = Header(None), 
         "threshold": active_threshold,
         "model_name": getattr(active_model,"model_name_",type(active_model.named_steps["classifier"]).__name__),
         "shap": shap_dynamic,
+        "recommendations": recommendations,
         "glucose": request.avg_glucose_level,
         "bmi": request.bmi,
         "bp": "Có" if request.hypertension == 1 else "Không",
         "risk": float(risk_prob * 100) if risk_prob <= 1 else float(risk_prob)
     }
     
+    new_prediction = models.Prediction(
+        user_id=target.id,
+        input_data=json.dumps(request.model_dump()),
+        result=str(is_high_risk),
+        confidence=risk_prob,
+    )
+    db.add(new_prediction)
+    db.flush()
+
     new_history = models.History(
         user_id=target.id,
+        prediction_id=new_prediction.id,
         action=json.dumps(action_data) 
     )
     db.add(new_history)
@@ -255,7 +335,8 @@ def predict(request: schemas.PredictRequest, authorization: str = Header(None), 
         risk_probability=risk_prob,
         message="Sàng lọc AI hoàn tất",
         threshold=active_threshold,
-        shap=shap_dynamic
+        shap=shap_dynamic,
+        recommendations=recommendations
     )
 # 5. API History
 @app.get("/history")
@@ -337,6 +418,7 @@ def delete_user(id: int, user=Depends(require_role("admin")), db: Session = Depe
     if target is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy tài khoản")
     db.query(models.History).filter(models.History.user_id == id).delete()
+    db.query(models.Prediction).filter(models.Prediction.user_id == id).delete()
     db.delete(target)
     db.commit()
     return {"message": "Đã xóa"}
@@ -349,13 +431,54 @@ def health():
     return {"status": "ok"}
 
 
+def get_model_file_info():
+    if not os.path.exists(MODEL_PATH):
+        return {"model_version": None, "model_sha256": None, "model_updated_at": None, "model_size_kb": None}
+    stat = os.stat(MODEL_PATH)
+    mtime_vn = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).astimezone(timezone(timedelta(hours=7)))
+    h = hashlib.sha256()
+    with open(MODEL_PATH, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    meta = getattr(model, "training_metadata_", None) or {}
+    version = getattr(model, "model_version_", None) or (meta.get("version") if isinstance(meta, dict) else None) or f"v1.0 ({mtime_vn.strftime('%Y%m%d')})"
+    return {
+        "model_version": version,
+        "model_sha256": h.hexdigest()[:16],
+        "model_updated_at": mtime_vn.strftime("%d/%m/%Y %H:%M:%S"),
+        "model_size_kb": round(stat.st_size / 1024, 1),
+    }
+
+
 @app.get("/admin/system")
 def system(user=Depends(require_role("admin")), db: Session = Depends(get_db)):
     db.execute(text("SELECT 1"))
+    info = get_model_file_info()
     return {"database": "ok", "history_count": db.query(models.History).count(),
+            "api_log_count": db.query(models.ApiLog).count(),
             "model": type(model.named_steps["classifier"]).__name__ if model else None,
             "threshold": threshold, "model_file": os.path.basename(MODEL_PATH),
+            **info,
             "metrics": getattr(model,"holdout_metrics_",None), "metadata": getattr(model,"training_metadata_",None)}
+
+
+@app.get("/admin/logs")
+def admin_logs(limit: int = Query(50, ge=1, le=500), user=Depends(require_role("admin")), db: Session = Depends(get_db)):
+    rows = db.query(models.ApiLog).order_by(models.ApiLog.id.desc()).limit(limit).all()
+    vn_tz = timezone(timedelta(hours=7))
+    return [
+        {
+            "id": r.id,
+            "timestamp": r.timestamp.replace(tzinfo=timezone.utc).astimezone(vn_tz).strftime("%d/%m/%Y %H:%M:%S"),
+            "user_email": r.user_email or "Khách",
+            "role": r.role or "—",
+            "method": r.method,
+            "path": r.path,
+            "status_code": r.status_code,
+            "duration_ms": r.duration_ms,
+        }
+        for r in rows
+    ]
 
 
 @app.post("/admin/model/reload")
@@ -378,50 +501,155 @@ def delete_history(id: int, user=Depends(require_role("admin")), db: Session = D
     return {"message": "Đã xóa lịch sử"}
 
 
+def _build_export_chart_png(records, active_threshold):
+    import io
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.5, 3.6), dpi=140)
+    fig.patch.set_facecolor("white")
+    if records:
+        xs = list(range(1, len(records) + 1))
+        risks = [float(r["risk"] or 0) for r in records]
+        glucoses = [float(r["glucose"] or 0) for r in records]
+        bmis = [float(r["bmi"] or 0) for r in records]
+        colors = ["#c35a45" if r["result"] == 1 else "#168873" for r in records]
+
+        ax1.plot(xs, risks, color="#087f8c", linewidth=1.6, alpha=0.75)
+        ax1.scatter(xs, risks, c=colors, s=36, zorder=3)
+        ax1.axhline(active_threshold * 100, color="#c35a45", linestyle="--", linewidth=1.2, label=f"Ngưỡng ({active_threshold*100:.1f}%)")
+        ax1.set_title("Điểm nguy cơ đột quỵ (%)", fontsize=10, fontweight="bold")
+        ax1.set_xlabel("Lần đo", fontsize=8.5)
+        ax1.set_ylabel("Nguy cơ (%)", fontsize=8.5)
+        ax1.set_ylim(0, 105)
+        ax1.grid(alpha=0.25)
+        ax1.legend(fontsize=8, loc="upper right")
+
+        ax2.scatter(glucoses, bmis, c=colors, s=42, alpha=0.85)
+        ax2.axvline(126, color="#cc9c37", linestyle=":", linewidth=1.1, label="Đường huyết 126")
+        ax2.axhline(25, color="#78909c", linestyle=":", linewidth=1.1, label="BMI 25")
+        ax2.set_title("Phân bố Đường huyết & BMI", fontsize=10, fontweight="bold")
+        ax2.set_xlabel("Đường huyết (mg/dL)", fontsize=8.5)
+        ax2.set_ylabel("BMI", fontsize=8.5)
+        ax2.grid(alpha=0.25)
+        ax2.legend(fontsize=8, loc="upper right")
+    else:
+        for ax, title in [(ax1, "Điểm nguy cơ đột quỵ (%)"), (ax2, "Phân bố Đường huyết & BMI")]:
+            ax.text(0.5, 0.5, "Chưa có dữ liệu sàng lọc", ha="center", va="center", fontsize=10, color="#666")
+            ax.set_title(title, fontsize=10, fontweight="bold")
+            ax.set_xticks([])
+            ax.set_yticks([])
+
+    plt.tight_layout()
+    buf = io.BytesIO()
+    fig.savefig(buf, format="png", dpi=140)
+    plt.close(fig)
+    return buf.getvalue()
+
+
+def _build_export_pdf(rows, records, chart_png, title_sub):
+    import io
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.backends.backend_pdf import PdfPages
+
+    buf = io.BytesIO()
+    with PdfPages(buf) as pdf:
+        # Trang 1: Tiêu đề + Tóm tắt + Biểu đồ
+        fig = plt.figure(figsize=(8.27, 11.69))
+        fig.patch.set_facecolor("white")
+        fig.text(0.06, 0.95, "BÁO CÁO TỔNG HỢP SÀNG LỌC NGUY CƠ ĐỘT QUỴ", fontsize=14, fontweight="bold", color="#0b5e6f")
+        fig.text(0.06, 0.925, title_sub, fontsize=10, color="#333333")
+        fig.text(0.06, 0.905, "Lưu ý: Kết quả sàng lọc tham khảo từ AI, không thay thế chẩn đoán lâm sàng.", fontsize=8.5, style="italic", color="#666666")
+
+        total = len(records)
+        high_cnt = sum(1 for r in records if r["result"] == 1)
+        avg_risk = (sum(float(r["risk"] or 0) for r in records) / total) if total else 0.0
+        fig.text(0.06, 0.87, f"Tổng lượt sàng lọc: {total}   |   Ca vượt ngưỡng: {high_cnt}   |   Điểm nguy cơ trung bình: {avg_risk:.1f}%", fontsize=9.5, fontweight="bold", color="#162a36")
+
+        ax_img = fig.add_axes([0.05, 0.54, 0.90, 0.31])
+        img = plt.imread(io.BytesIO(chart_png), format="png")
+        ax_img.imshow(img)
+        ax_img.axis("off")
+
+        # Bảng dữ liệu (tối đa 16 dòng đầu trên trang 1)
+        table_rows = rows[1:17]
+        if table_rows:
+            ax_tbl = fig.add_axes([0.05, 0.06, 0.90, 0.45])
+            ax_tbl.axis("off")
+            display_rows = [[str(c)[:22] for c in r] for r in table_rows]
+            tbl = ax_tbl.table(cellText=display_rows, colLabels=rows[0], loc="upper center", cellLoc="left")
+            tbl.auto_set_font_size(False)
+            tbl.set_fontsize(7.2)
+            tbl.scale(1, 1.35)
+            for (r_i, c_i), cell in tbl.get_celld().items():
+                if r_i == 0:
+                    cell.set_facecolor("#0b5e6f")
+                    cell.set_text_props(color="white", fontweight="bold")
+                elif r_i % 2 == 0:
+                    cell.set_facecolor("#f4f7f9")
+        pdf.savefig(fig)
+        plt.close(fig)
+
+        # Các trang tiếp theo nếu > 16 dòng
+        for offset in range(17, len(rows), 28):
+            chunk = rows[offset:offset + 28]
+            fig2 = plt.figure(figsize=(8.27, 11.69))
+            fig2.text(0.06, 0.95, "CHI TIẾT KẾT QUẢ SÀNG LỌC (TIẾP THEO)", fontsize=12, fontweight="bold", color="#0b5e6f")
+            ax_t = fig2.add_axes([0.05, 0.06, 0.90, 0.86])
+            ax_t.axis("off")
+            display_rows = [[str(c)[:22] for c in r] for r in chunk]
+            tbl2 = ax_t.table(cellText=display_rows, colLabels=rows[0], loc="upper center", cellLoc="left")
+            tbl2.auto_set_font_size(False)
+            tbl2.set_fontsize(7.2)
+            tbl2.scale(1, 1.35)
+            for (r_i, c_i), cell in tbl2.get_celld().items():
+                if r_i == 0:
+                    cell.set_facecolor("#0b5e6f")
+                    cell.set_text_props(color="white", fontweight="bold")
+                elif r_i % 2 == 0:
+                    cell.set_facecolor("#f4f7f9")
+            pdf.savefig(fig2)
+            plt.close(fig2)
+    return buf.getvalue()
+
+
 @app.get("/doctor/export")
-def export(format: str = "xlsx", user=Depends(require_role("doctor")), db: Session = Depends(get_db)):
+def export(format: str = "xlsx", patient_id: int | None = None, user=Depends(require_role("doctor")), db: Session = Depends(get_db)):
     import io
     import zipfile
     from xml.sax.saxutils import escape
     from fastapi.responses import Response
-    rows = [["Patient ID", "Name", "Email", "Date", "Glucose", "BMI", "Risk (%)", "Result"]]
-    for patient in db.query(models.User).filter(models.User.role == "user").all():
-        for h in history_for(patient.id, db):
-            rows.append([patient.id, patient.full_name, patient.email, h["date"], h.get("glucose"), h.get("bmi"), h.get("risk"), h["prediction_result"]])
     if format not in ("xlsx", "pdf"):
         raise HTTPException(status_code=422, detail="Định dạng phải là xlsx hoặc pdf")
+    if patient_id is not None:
+        patient = db.get(models.User, patient_id)
+        if not patient or patient.role != "user":
+            raise HTTPException(status_code=404, detail="Không tìm thấy bệnh nhân")
+        patients_list = [patient]
+        title_sub = f"Hồ sơ bệnh nhân: {patient.full_name} (Mã #{patient.id})"
+    else:
+        patients_list = db.query(models.User).filter(models.User.role == "user").all()
+        title_sub = f"Tổng hợp toàn bộ bệnh nhân ({len(patients_list)} hồ sơ)"
+
+    rows = [["Mã BN", "Họ tên", "Email", "Ngày đo", "Đường huyết", "BMI", "Nguy cơ (%)", "Kết quả"]]
+    records = []
+    for patient in patients_list:
+        for h in history_for(patient.id, db):
+            res_label = "Vượt ngưỡng" if h["prediction_result"] == 1 else "Dưới ngưỡng"
+            risk_val = round(float(h.get("risk") or 0), 1)
+            rows.append([patient.id, patient.full_name, patient.email, h["date"], h.get("glucose"), h.get("bmi"), risk_val, res_label])
+            records.append({"risk": risk_val, "glucose": h.get("glucose"), "bmi": h.get("bmi"), "result": h["prediction_result"]})
+
+    chart_png = _build_export_chart_png(records, threshold)
+    filename_base = f"screening_patient_{patient_id}" if patient_id is not None else "screening"
+
     if format == "pdf":
-        # Standard PDF with a core font. Transliterate Vietnamese for font portability.
-        import unicodedata
-        lines = ["STROKE SCREENING REPORT", "Reference screening only - not a medical diagnosis."]
-        for row in rows:
-            line = " | ".join(str(v if v is not None else "") for v in row)
-            line = unicodedata.normalize("NFKD", line.replace("đ", "d").replace("Đ", "D")).encode("ascii", "ignore").decode()
-            lines.extend(line[i:i+110] for i in range(0, len(line), 110))
-        objects = [b"", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"]
-        pages = []
-        for offset in range(0, len(lines), 48):
-            page_id, stream_id = len(objects)+1, len(objects)+2
-            pages.append(page_id)
-            content = "BT /F1 9 Tf 32 800 Td 15 TL "
-            for line in lines[offset:offset+48]:
-                safe = line.replace(chr(92), chr(92)*2).replace("(", chr(92)+"(").replace(")", chr(92)+")")
-                content += "(" + safe + ") Tj T* "
-            content = (content + "ET").encode("ascii")
-            objects.append(f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 842 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {stream_id} 0 R >>".encode())
-            objects.append(f"<< /Length {len(content)} >>\nstream\n".encode()+content+b"\nendstream")
-        objects[0] = b"<< /Type /Catalog /Pages 2 0 R >>"
-        objects[1] = ("<< /Type /Pages /Count " + str(len(pages)) + " /Kids [" + " ".join(f"{n} 0 R" for n in pages) + "] >>").encode()
-        pdf, positions = bytearray(b"%PDF-1.4\n"), [0]
-        for n, obj in enumerate(objects, 1):
-            positions.append(len(pdf))
-            pdf.extend(f"{n} 0 obj\n".encode()+obj+b"\nendobj\n")
-        start = len(pdf)
-        pdf.extend(f"xref\n0 {len(positions)}\n0000000000 65535 f \n".encode())
-        for pos in positions[1:]:
-            pdf.extend(f"{pos:010d} 00000 n \n".encode())
-        pdf.extend(f"trailer << /Size {len(positions)} /Root 1 0 R >>\nstartxref\n{start}\n%%EOF".encode())
-        return Response(bytes(pdf), media_type="application/pdf", headers={"Content-Disposition": 'attachment; filename="screening.pdf"'})
+        pdf_bytes = _build_export_pdf(rows, records, chart_png, title_sub)
+        return Response(pdf_bytes, media_type="application/pdf", headers={"Content-Disposition": f'attachment; filename="{filename_base}.pdf"'})
+
     xml_rows = []
     for row in rows:
         cells = []
@@ -431,14 +659,31 @@ def export(format: str = "xlsx", user=Depends(require_role("doctor")), db: Sessi
             else:
                 cells.append('<c t="inlineStr"><is><t>' + escape(str(value or "")) + '</t></is></c>')
         xml_rows.append('<row>' + ''.join(cells) + '</row>')
+    drawing_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<xdr:wsDr xmlns:xdr="http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<xdr:twoCellAnchor>'
+        '<xdr:from><xdr:col>9</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>1</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>'
+        '<xdr:to><xdr:col>19</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>20</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>'
+        '<xdr:pic><xdr:nvPicPr><xdr:cNvPr id="2" name="ScreeningChart"/><xdr:cNvPicPr/></xdr:nvPicPr>'
+        '<xdr:blipFill><a:blip xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" r:embed="rId1"/><a:stretch><a:fillRect/></a:stretch></xdr:blipFill>'
+        '<xdr:spPr><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></xdr:spPr></xdr:pic>'
+        '<xdr:clientData/>'
+        '</xdr:twoCellAnchor></xdr:wsDr>'
+    )
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as z:
-        z.writestr('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>')
+        z.writestr('[Content_Types].xml', '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Default Extension="png" ContentType="image/png"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/drawings/drawing1.xml" ContentType="application/vnd.openxmlformats-officedocument.drawing+xml"/></Types>')
         z.writestr('_rels/.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>')
         z.writestr('xl/workbook.xml', '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Screening" sheetId="1" r:id="rId1"/></sheets></workbook>')
         z.writestr('xl/_rels/workbook.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>')
-        z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>' + ''.join(xml_rows) + '</sheetData></worksheet>')
-    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": 'attachment; filename="screening.xlsx"'})
+        z.writestr('xl/worksheets/sheet1.xml', '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetData>' + ''.join(xml_rows) + '</sheetData><drawing r:id="rId1"/></worksheet>')
+        z.writestr('xl/worksheets/_rels/sheet1.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing" Target="../drawings/drawing1.xml"/></Relationships>')
+        z.writestr('xl/drawings/drawing1.xml', drawing_xml)
+        z.writestr('xl/drawings/_rels/drawing1.xml.rels', '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/chart1.png"/></Relationships>')
+        z.writestr('xl/media/chart1.png', chart_png)
+    return Response(output.getvalue(), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", headers={"Content-Disposition": f'attachment; filename="{filename_base}.xlsx"'})
 
 
 @app.get("/config")
